@@ -13,3 +13,19 @@ venv/
 *.swp
 .DS_Store
 .openchamber/
+
+# Sensitif: cookie sesi, secret, key, data lokal
+cookies.txt
+*cookies*.txt
+*.cookie
+*.cookies
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.db
+data/
+backups/
+*.bak
+*.bak-*

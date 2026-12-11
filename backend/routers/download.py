@@ -13,6 +13,14 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 from starlette.background import BackgroundTask
 from backend.services.downloader import DownloadManager
+from backend.services.errors import (
+    friendly_error,
+    ensure_single_video,
+    reject_playlist_url,
+    UnsupportedContentError,
+)
+from backend.services.fallbacks import resolve_fallback, FallbackError, has_fallback
+from backend.services.url_guard import validate_public_url, UnsafeURLError
 
 router = APIRouter(prefix="/api")
 limiter = Limiter(key_func=get_remote_address)
@@ -55,28 +63,65 @@ async def scan_url(request: Request, data: ScanRequest):
         raise HTTPException(400, "URL tidak boleh kosong")
 
     try:
-        info_opts = dm._base_opts()
-        with yt_dlp.YoutubeDL(info_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            title = info.get("title", "Video")
-            thumbnail = info.get("thumbnail", "")
-            duration = info.get("duration", 0)
-            mins, secs = divmod(int(duration), 60)
-            hrs, mins = divmod(mins, 60)
-            duration_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+        url = validate_public_url(url)
+        reject_playlist_url(url)
+    except (UnsafeURLError, UnsupportedContentError) as e:
+        raise HTTPException(400, str(e)) from e
 
-            return {
-                "title": title,
-                "thumbnail": thumbnail,
-                "duration": duration_str,
-            }
+    def _extract():
+        with yt_dlp.YoutubeDL(dm._base_opts()) as ydl:
+            return ensure_single_video(ydl.extract_info(url, download=False))
+
+    try:
+        # extract_info itu blocking; jalankan di thread agar tidak menahan
+        # event loop (SSE progress request lain tetap terlayani).
+        info = await asyncio.to_thread(_extract)
+    except UnsupportedContentError as e:
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
-        msg = str(e)
-        if msg.startswith("ERROR: "):
-            msg = msg[7:]
-        if "authentication" in msg.lower() or "login" in msg.lower():
-            msg += "\n\nTips: Upload cookies.txt lewat menu Cookie Auth"
-        raise HTTPException(400, msg)
+        # Platform seperti Instagram/Reddit menolak tanpa cookies. Coba
+        # jalur publik sebelum menampilkan error ke user.
+        original_msg = friendly_error(e)
+        try:
+            fallback = await asyncio.to_thread(resolve_fallback, url)
+        except FallbackError as fb_err:
+            # Kalau jalur publik sudah dicoba dan tetap gagal, pesan
+            # "butuh login" dari yt-dlp menyesatkan: masalahnya bukan
+            # cookies. Tampilkan alasan fallback saja.
+            if has_fallback(url):
+                raise HTTPException(400, str(fb_err)) from e
+            raise HTTPException(400, f"{original_msg}\n\n{fb_err}") from e
+        except Exception:
+            raise HTTPException(400, original_msg) from e
+        if fallback is None:
+            raise HTTPException(400, original_msg) from e
+        info = {
+            "title": fallback.title,
+            "thumbnail": fallback.thumbnail,
+            "duration": fallback.duration,
+            "_fallback": True,
+        }
+
+    title = info.get("title", "Video")
+    thumbnail = info.get("thumbnail", "")
+    duration = info.get("duration", 0)
+    # Durasi 0/None bukan berarti video 0 detik; lebih baik kosongkan
+    # daripada UI menampilkan "0:00".
+    if duration:
+        mins, secs = divmod(int(duration), 60)
+        hrs, mins = divmod(mins, 60)
+        duration_str = f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+    else:
+        duration_str = ""
+
+    return {
+        "title": title,
+        "thumbnail": thumbnail,
+        "duration": duration_str,
+        # Beri tahu UI bahwa link ini butuh jalur fallback, agar pesan
+        # "butuh cookies" tidak muncul padahal berhasil.
+        "fallback": bool(info.get("_fallback")),
+    }
 
 
 @router.post("/download")
@@ -89,6 +134,12 @@ async def start_download(request: Request, data: DownloadRequest):
         raise HTTPException(400, "URL tidak boleh kosong")
     if fmt not in ("mp3", "mp4"):
         raise HTTPException(400, "Format harus mp3 atau mp4")
+
+    try:
+        url = validate_public_url(url)
+        reject_playlist_url(url)
+    except (UnsafeURLError, UnsupportedContentError) as e:
+        raise HTTPException(400, str(e)) from e
 
     download_id = dm.create_download(url, fmt)
     asyncio.create_task(dm.run_download(download_id))
@@ -151,13 +202,17 @@ async def cookies_status():
 
 
 @router.get("/progress/{download_id}")
-async def progress(download_id: str):
+async def progress(download_id: str, request: Request):
     state = dm.get_state(download_id)
     if not state:
         raise HTTPException(404, "Download tidak ditemukan")
 
     async def event_generator():
         while True:
+            # Hentikan stream kalau client sudah pergi (tab ditutup / pindah).
+            if await request.is_disconnected():
+                break
+
             s = dm.get_state(download_id)
             if not s:
                 yield f"data: {json.dumps({'status': 'not_found'})}\n\n"
@@ -187,27 +242,41 @@ async def progress(download_id: str):
 
 @router.get("/file/{download_id}")
 async def get_file(download_id: str):
-    state = dm.get_state(download_id)
-    if not state or state["status"] != "complete":
+    # Klaim file secara atomik: hanya satu request yang boleh mengunduh,
+    # dan status served langsung ter-set agar tidak dobel.
+    state = dm.claim_file(download_id)
+    if state is None:
         raise HTTPException(404, "File belum siap atau tidak ditemukan")
+    if state is False:
+        raise HTTPException(410, "File sudah pernah diunduh dan telah dihapus")
 
     filepath = state.get("filepath")
     if not filepath or not os.path.exists(filepath):
         dm.pop_state(download_id)
         raise HTTPException(404, "File tidak ditemukan di server")
 
-    if state.get("served"):
-        raise HTTPException(410, "File sudah pernah diunduh dan telah dihapus")
-
     title = state.get("title", "download")
     ext = "mp3" if state.get("format") == "mp3" else "mp4"
     media_type = "audio/mpeg" if ext == "mp3" else "video/mp4"
 
-    dm.update_state(download_id, served=True)
-
     safe_title = sanitize_filename(title)
     filename = f"{safe_title}.{ext}"
-    encoded_filename = quote(filename)
+    # filename="..." hanya boleh ASCII (RFC 6266); Starlette meng-encode header
+    # sebagai latin-1, jadi karakter seperti ’ (U+2019), emoji, atau CJK di
+    # filename="" bikin UnicodeEncodeError -> 500. Nama UTF-8 penuh tetap
+    # dikirim lewat filename*=UTF-8'' di bawah.
+    ascii_stem = (
+        unicodedata.normalize("NFKD", safe_title)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    ascii_stem = re.sub(r'[\\"\r\n]', "_", ascii_stem).strip()
+    # Judul yang seluruhnya non-ASCII (mis. CJK/emoji) bisa menyisakan nama
+    # kosong atau hanya tanda baca; pakai fallback yang aman.
+    if not re.search(r"[A-Za-z0-9]", ascii_stem):
+        ascii_stem = "download"
+    ascii_filename = f"{ascii_stem}.{ext}"
+    encoded_filename = quote(filename, safe="")
 
     def cleanup():
         dm.delete_file_and_state(download_id)
@@ -215,9 +284,11 @@ async def get_file(download_id: str):
     return FileResponse(
         path=filepath,
         media_type=media_type,
-        filename=filename,
         headers={
-            "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{encoded_filename}"
+            "Content-Disposition": (
+                f'attachment; filename="{ascii_filename}"; '
+                f"filename*=UTF-8''{encoded_filename}"
+            )
         },
         background=BackgroundTask(cleanup),
     )

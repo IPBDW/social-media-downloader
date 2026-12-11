@@ -9,6 +9,9 @@ import logging
 import uuid
 import yt_dlp
 
+from backend.services.errors import friendly_error, ensure_single_video
+from backend.services.fallbacks import resolve_fallback, has_fallback, FallbackError
+
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -20,6 +23,12 @@ log = logging.getLogger("downloader")
 
 # Limit ukuran file download (default 1 GB; override via env)
 MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "1024"))
+MAX_FILE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+
+
+def format_size_error(size):
+    return (f"File terlalu besar ({size / 1024 / 1024:.1f} MB). "
+            f"Max {MAX_FILE_SIZE_MB} MB.")
 
 
 class DownloadManager:
@@ -30,6 +39,11 @@ class DownloadManager:
         self.downloads_dir = os.path.join(tempfile.gettempdir(), "social-downloader")
         self.cookies_path = None
         os.makedirs(self.downloads_dir, exist_ok=True)
+        # Cookies yang di-upload sebelumnya tetap ada di disk; pakai lagi
+        # supaya restart proses tidak membuat status jadi "Tidak aktif".
+        existing_cookies = os.path.join(self.downloads_dir, "cookies.txt")
+        if os.path.isfile(existing_cookies) and os.path.getsize(existing_cookies) > 0:
+            self.cookies_path = existing_cookies
         log.info("DownloadManager initialized, temp dir: %s", self.downloads_dir)
 
     def set_cookies(self, path):
@@ -80,6 +94,21 @@ class DownloadManager:
     def pop_state(self, download_id):
         with self.lock:
             return self.states.pop(download_id, None)
+
+    def claim_file(self, download_id):
+        """Ambil state secara atomik dan tandai served.
+
+        Mencegah dua request bersamaan mengunduh file yang sama, dan
+        memastikan `served` hanya di-set kalau file benar-benar siap.
+        """
+        with self.lock:
+            state = self.states.get(download_id)
+            if not state or state.get("status") != "complete":
+                return None
+            if state.get("served"):
+                return False
+            state["served"] = True
+            return dict(state)
 
     def delete_file_and_state(self, download_id):
         self.delete_file(download_id)
@@ -138,6 +167,8 @@ class DownloadManager:
 
         Penting: JANGAN hapus partial files (.part, .ytdl, .tmp) dari
         download yang sedang berjalan (status extracting/downloading/processing).
+        File yang baru dibuat juga di-protect sebentar, supaya proses lain
+        (atau instance lain) yang sedang menulis tidak ikut terhapus.
         """
         try:
             if not os.path.exists(self.downloads_dir):
@@ -158,6 +189,9 @@ class DownloadManager:
             if self.cookies_path:
                 protected.add(os.path.basename(self.cookies_path))
 
+            now = time.time()
+            min_age = 900  # 15 menit; file lebih baru dari ini dianggap in-flight
+
             for f in os.listdir(self.downloads_dir):
                 filepath = os.path.join(self.downloads_dir, f)
 
@@ -175,6 +209,15 @@ class DownloadManager:
                 )
                 if belongs_to_active:
                     log.debug("Skipping active file: %s", filepath)
+                    continue
+
+                # Skip file yang baru dibuat: mungkin milik proses/instance lain
+                # yang sedang menulis dan belum sempat membuat state di sini.
+                try:
+                    if now - os.path.getmtime(filepath) < min_age:
+                        log.debug("Skipping recently modified file: %s", filepath)
+                        continue
+                except OSError:
                     continue
 
                 # Skip partial files kalau ada active download apapun
@@ -205,17 +248,36 @@ class DownloadManager:
         opts = {
             "quiet": quiet,
             "no_warnings": True,
+            # Jangan pernah ambil seluruh playlist/channel dari satu link;
+            # UI hanya menangani satu video.
+            "noplaylist": True,
+            # Batasi durasi ekstraksi metadata agar request tidak menggantung.
+            "socket_timeout": 30,
+            "retries": 3,
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept-Language": "en-US,en;q=0.9",
             },
         }
+        # Reddit memblokir IP ini untuk request biasa; impersonate Chrome
+        # lewat curl_cffi. Lewati kalau curl_cffi tidak terpasang.
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            import curl_cffi  # noqa: F401
+            opts["impersonate"] = ImpersonateTarget("chrome")
+        except ImportError:
+            log.debug("Impersonation tidak aktif: curl_cffi tidak terpasang")
         if progress_hook is not None:
             opts["progress_hooks"] = [progress_hook]
         if self.cookies_path and os.path.exists(self.cookies_path):
             opts["cookiefile"] = self.cookies_path
             log.debug("Using cookies: %s", self.cookies_path)
         return opts
+
+    def _extract_info(self, url):
+        """Ambil metadata satu video lewat yt-dlp (blocking)."""
+        with yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+            return ydl.extract_info(url, download=False)
 
     async def run_download(self, download_id):
         log.debug("run_download called: id=%s", download_id)
@@ -310,54 +372,92 @@ class DownloadManager:
                     )
 
             log.info("Extracting video info... id=%s", download_id)
+            # URL yang benar-benar diunduh. Biasanya sama dengan URL input,
+            # tapi bisa diganti hasil fallback (Instagram embed / Reddit HLS).
+            target_url = url
+            info = None
             try:
                 # Pakai _base_opts yang sama dengan download (User-Agent dll)
-                info_opts = self._base_opts()
-                with yt_dlp.YoutubeDL(info_opts) as ydl:
-                    info = ydl.extract_info(url, download=False)
-                    title = info.get("title", "video")
-                    thumbnail = info.get("thumbnail", "")
-                    duration = info.get("duration", 0)
-
-                    # Cek estimasi ukuran file — reject kalau terlalu besar
-                    filesize = (
-                        info.get("filesize")
-                        or info.get("filesize_approx")
-                        or 0
-                    )
-                    if filesize and filesize > MAX_FILE_SIZE_MB * 1024 * 1024:
-                        msg = (f"File terlalu besar ({filesize / 1024 / 1024:.1f} MB). "
-                               f"Max {MAX_FILE_SIZE_MB} MB.")
-                        log.warning("Reject: id=%s size=%s", download_id, filesize)
-                        self.update_state(download_id, status="error", message=msg)
-                        return
-
-                    mins, secs = divmod(int(duration), 60)
-                    hrs, mins = divmod(mins, 60)
-                    if hrs:
-                        duration_str = f"{hrs}:{mins:02d}:{secs:02d}"
-                    else:
-                        duration_str = f"{mins}:{secs:02d}"
-                    log.info("Info extracted: id=%s title='%s' duration=%ss size=%s",
-                             download_id, title, duration, filesize)
-                    self.update_state(
-                        download_id,
-                        title=title,
-                        thumbnail=thumbnail,
-                        duration=duration,
-                        duration_str=duration_str,
-                    )
+                info = ensure_single_video(
+                    self._extract_info(url)
+                )
             except Exception as e:
-                msg = str(e)
-                if msg.startswith("ERROR: "):
-                    msg = msg[7:]
-                log.error("Info extraction failed: id=%s error=%s", download_id, msg)
-                if "authentication" in msg.lower() or "login" in msg.lower():
-                    msg += "\n\nTips: Upload cookies.txt lewat menu 'Cookie Auth' di atas"
+                # yt-dlp butuh cookies untuk IG/Reddit. Coba jalur publik
+                # sebelum menyerah, supaya user tidak wajib upload cookies.
+                msg = friendly_error(e)
+                log.info("yt-dlp gagal, coba fallback: id=%s error=%s",
+                         download_id, msg)
+                try:
+                    fallback_info = resolve_fallback(url)
+                except FallbackError as fb_err:
+                    log.error("Fallback gagal: id=%s error=%s", download_id, fb_err)
+                    message = str(fb_err) if has_fallback(url) else f"{msg}\n\n{fb_err}"
+                    self.update_state(
+                        download_id, status="error", message=message,
+                    )
+                    return
+                except Exception as fb_err:
+                    log.error("Fallback error: id=%s error=%s", download_id, fb_err)
+                    self.update_state(download_id, status="error", message=msg)
+                    return
+
+                if fallback_info is None:
+                    self.update_state(download_id, status="error", message=msg)
+                    return
+
+                target_url = fallback_info.media_url
+                info = {
+                    "title": fallback_info.title,
+                    "thumbnail": fallback_info.thumbnail,
+                    "duration": fallback_info.duration,
+                    "filesize": 0,
+                }
+                log.info("Fallback dipakai: id=%s url=%s", download_id, target_url)
+
+            title = info.get("title", "video")
+            thumbnail = info.get("thumbnail", "")
+            duration = info.get("duration", 0)
+
+            # Cek estimasi ukuran file — reject kalau terlalu besar.
+            # Kalau yt-dlp tidak melaporkan ukuran (umum di Facebook,
+            # sebagian TikTok, dan generic extractor), filesize=0 dan
+            # pengecekan harus dilakukan lagi setelah download selesai.
+            filesize = (
+                info.get("filesize")
+                or info.get("filesize_approx")
+                or 0
+            )
+            if not filesize:
+                for f in info.get("requested_formats") or []:
+                    filesize += (
+                        f.get("filesize") or f.get("filesize_approx") or 0
+                    )
+            if filesize and filesize > MAX_FILE_BYTES:
+                log.warning("Reject: id=%s size=%s", download_id, filesize)
                 self.update_state(
-                    download_id, status="error", message=msg,
+                    download_id, status="error",
+                    message=format_size_error(filesize),
                 )
                 return
+
+            if duration:
+                mins, secs = divmod(int(duration), 60)
+                hrs, mins = divmod(mins, 60)
+                if hrs:
+                    duration_str = f"{hrs}:{mins:02d}:{secs:02d}"
+                else:
+                    duration_str = f"{mins}:{secs:02d}"
+            else:
+                duration_str = ""
+            log.info("Info extracted: id=%s title='%s' duration=%ss size=%s",
+                     download_id, title, duration, filesize)
+            self.update_state(
+                download_id,
+                title=title,
+                thumbnail=thumbnail,
+                duration=duration,
+                duration_str=duration_str,
+            )
 
             output_template = os.path.join(
                 self.downloads_dir, f"{download_id}.%(ext)s"
@@ -388,15 +488,11 @@ class DownloadManager:
             log.info("Starting download... id=%s", download_id)
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([url])
+                    ydl.download([target_url])
                     log.info("ydl.download returned successfully: id=%s", download_id)
             except Exception as e:
-                msg = str(e)
-                if msg.startswith("ERROR: "):
-                    msg = msg[7:]
+                msg = friendly_error(e)
                 log.error("Download failed: id=%s error=%s", download_id, msg)
-                if "authentication" in msg.lower() or "login" in msg.lower():
-                    msg += "\n\nTips: Upload cookies.txt lewat menu 'Cookie Auth' di atas"
                 self.update_state(
                     download_id, status="error", message=msg,
                 )
@@ -406,25 +502,42 @@ class DownloadManager:
             expected = os.path.join(self.downloads_dir, f"{download_id}.{ext}")
             log.info("Checking output file: %s", expected)
 
-            if os.path.exists(expected):
-                size = os.path.getsize(expected)
-                log.info("File found: %s size=%d bytes", expected, size)
+            found = expected if os.path.exists(expected) else None
+            if not found:
+                # Cari output dengan ekstensi lain (mis. webm/mkv/m4a), tapi
+                # jangan pernah ambil partial file (.part/.ytdl) atau thumbnail.
+                for f in sorted(os.listdir(self.downloads_dir)):
+                    if not f.startswith(f"{download_id}."):
+                        continue
+                    if f.endswith((".part", ".ytdl", ".tmp", ".jpg", ".webp", ".png")):
+                        continue
+                    found = os.path.join(self.downloads_dir, f)
+                    break
+
+            if not found:
+                log.error("Output file not found for id=%s", download_id)
                 self.update_state(
                     download_id,
-                    status="complete",
-                    progress=100,
-                    message="Selesai!",
-                    filepath=expected,
+                    status="error",
+                    message="File tidak ditemukan setelah download",
                 )
             else:
-                found = None
-                for f in os.listdir(self.downloads_dir):
-                    if f.startswith(download_id):
-                        found = os.path.join(self.downloads_dir, f)
-                        break
-                if found:
-                    size = os.path.getsize(found)
-                    log.info("File found (alt): %s size=%d bytes", found, size)
+                size = os.path.getsize(found)
+                log.info("File found: %s size=%d bytes", found, size)
+                if size > MAX_FILE_BYTES:
+                    # Ukuran tidak diketahui saat extract_info (filesize=0),
+                    # jadi limit baru bisa ditegakkan setelah file jadi.
+                    log.warning("Reject after download: id=%s size=%s",
+                                download_id, size)
+                    try:
+                        os.remove(found)
+                    except OSError:
+                        pass
+                    self.update_state(
+                        download_id, status="error",
+                        message=format_size_error(size),
+                    )
+                else:
                     self.update_state(
                         download_id,
                         status="complete",
@@ -432,16 +545,17 @@ class DownloadManager:
                         message="Selesai!",
                         filepath=found,
                     )
-                else:
-                    log.error("Output file not found for id=%s", download_id)
-                    self.update_state(
-                        download_id,
-                        status="error",
-                        message="File tidak ditemukan setelah download",
-                    )
 
             elapsed = time.time() - start_time
             log.info("Worker done: id=%s elapsed=%.1fs", download_id, elapsed)
+
+        except Exception as e:
+            # Exception tak terduga jangan biarkan state aktif: SSE tidak
+            # pernah selesai dan UI berputar terus.
+            log.exception("Worker failed: id=%s", download_id)
+            self.update_state(
+                download_id, status="error", message=friendly_error(e),
+            )
 
         finally:
             self.semaphore.release()
